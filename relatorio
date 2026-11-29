@@ -1,0 +1,2 @@
+#!/usr/bin/env bash
+/home/dark09/vendas-auto/.venv/bin/python /home/dark09/vendas-auto/sociedade/relatorio.py

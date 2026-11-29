@@ -81,8 +81,6 @@ def extrair_produto(url: str, pasta_destino: Path) -> dict:
         log(f"A aceder ao produto em segundo plano: {url}")
         page.goto(url, wait_until="domcontentloaded", timeout=60000)
         page.wait_for_timeout(4500)
-        page.evaluate("window.scrollBy(0, 700)")
-        page.wait_for_timeout(1500)
 
         url_atual = page.url
         if "/item/" in url_atual and ("login" in url_atual.lower() or "punish" in url_atual.lower()):
@@ -112,33 +110,40 @@ def extrair_produto(url: str, pasta_destino: Path) -> dict:
             except Exception:
                 pass
 
+        # 1. Lê exclusivamente a lista oficial de fotos da galeria do anúncio (imagePathList)
         urls_imagens = []
-        og_img = soup.find("meta", property="og:image")
-        if og_img and og_img.get("content"):
-            urls_imagens.append(og_img["content"])
+        match_galeria = re.search(r'"imagePathList"\s*:\s*\[([^\]]+)\]', html_bruto)
+        if match_galeria:
+            bloco_limpo = match_galeria.group(1).replace("\\/", "/")
+            urls_imagens.extend(re.findall(r'https?://[^"\'\s,]+', bloco_limpo))
 
-        for img in soup.find_all("img"):
-            src = img.get("src") or img.get("data-src") or ""
-            if any(dom in src for dom in ["alicdn.com", "aliexpress-media.com"]):
-                urls_imagens.append(src)
+        # 2. Fallback restrito apenas à caixa da galeria no topo esquerdo (ignora recomendações)
+        if not urls_imagens:
+            og_img = soup.find("meta", property="og:image")
+            if og_img and og_img.get("content"):
+                urls_imagens.append(og_img["content"])
 
-        urls_script = re.findall(
-            r'https://[a-zA-Z0-9.-]+\.(?:alicdn\.com|aliexpress-media\.com)/kf/[A-Za-z0-9_-]+\.(?:jpg|png|jpeg|webp)',
-            html_bruto,
-        )
-        urls_imagens.extend(urls_script)
+            imgs_galeria_dom = page.evaluate("""() => {
+                return Array.from(document.querySelectorAll('img'))
+                    .filter(img => {
+                        const r = img.getBoundingClientRect();
+                        return r.top >= 0 && r.top < 720 && r.left >= 0 && r.left < 620 && r.width >= 45;
+                    })
+                    .map(img => img.src);
+            }""")
+            urls_imagens.extend(imgs_galeria_dom)
 
         vistos = set()
         for img_url in urls_imagens:
             if img_url.startswith("//"):
                 img_url = "https:" + img_url
-            clean_url = re.sub(r"_\d+x\d+.*", "", img_url)
-            if clean_url in vistos or any(x in clean_url.lower() for x in ["icon", "logo", "avatar", "badge", "sprite", "154x64"]):
+            clean_url = re.sub(r"_\d+x\d+.*$", "", img_url)
+            if clean_url in vistos or any(x in clean_url.lower() for x in ["icon", "logo", "avatar", "badge", "sprite"]):
                 continue
             vistos.add(clean_url)
             try:
                 resp = requests.get(clean_url, timeout=15)
-                if resp.status_code == 200 and len(resp.content) > 20000:
+                if resp.status_code == 200 and len(resp.content) > 15000:
                     img_path = pasta_destino / f"img{len(dados['imagens']) + 1}.jpg"
                     img_path.write_bytes(resp.content)
                     dados["imagens"].append(str(img_path))
@@ -149,7 +154,7 @@ def extrair_produto(url: str, pasta_destino: Path) -> dict:
 
         browser.close()
 
-    log(f"Mídias capturadas: {len(dados['imagens'])} imagens | Vídeo: {'Sim' if dados['video'] else 'Não'}")
+    log(f"Mídias exclusivas do anúncio: {len(dados['imagens'])} imagens | Vídeo: {'Sim' if dados['video'] else 'Não'}")
     return dados
 
 
@@ -191,12 +196,9 @@ Responde APENAS em JSON válido com estas chaves:
                     log(f"Copy gerada via Gemini API ({modelo}).")
                     break
                 elif r.status_code in (400, 403):
-                    log(f"Chave GEMINI_API_KEY inválida (HTTP {r.status_code}); a usar gerador rápido local.")
                     break
             except Exception:
                 continue
-    else:
-        log("GEMINI_API_KEY não configurada no .env; a usar gerador rápido local.")
 
     match = re.search(r"\{.*\}", resposta_texto, re.DOTALL)
     if match:
@@ -230,7 +232,6 @@ def sintetizar_voz_blindada(texto: str, audio_mp3: Path) -> None:
         except Exception:
             continue
 
-    log("Servidor Edge-TTS indisponível; a usar motor de reserva gTTS...")
     tts = gTTS(text=texto, lang="pt", tld="com.br")
     tts.save(str(audio_mp3))
     log("Áudio gerado via gTTS.")
@@ -252,6 +253,7 @@ def produzir_video(dados: dict, copy: dict, pasta: Path) -> Path:
         f"drawbox=x=60:y=150:w=960:h=110:color=#dc2626@0.92:t=fill,"
         f"drawtext={opcao_fonte}text='{banner}':fontcolor=white:fontsize=42:x=(w-text_w)/2:y=185"
     )
+    filtro_audio = "aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=1.4"
 
     if dados.get("video") and Path(dados["video"]).exists():
         cmd = [
@@ -261,10 +263,11 @@ def produzir_video(dados: dict, copy: dict, pasta: Path) -> Path:
             "-filter_complex",
             f"[0:v]setpts=0.88*PTS,scale=1080:1920:force_original_aspect_ratio=decrease,"
             f"pad=1080:1920:(ow-iw)/2:(oh-ih)/2:color=#0b0f19,setsar=1,{filtro_banner}[outv];"
-            f"[1:a]highpass=f=80,acompressor=threshold=-18dB:ratio=3:attack=5:release=50[outa]",
+            f"[1:a]{filtro_audio}[outa]",
             "-map", "[outv]", "-map", "[outa]",
-            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-shortest",
-            str(video_out),
+            "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2",
+            "-shortest", str(video_out),
         ]
     else:
         dur = float(
@@ -290,18 +293,28 @@ def produzir_video(dados: dict, copy: dict, pasta: Path) -> Path:
             concat_s += f"[v{i}]"
         cmd.extend(["-i", str(audio_mp3)])
         filtros.append(f"{concat_s}concat=n={len(imgs)}:v=1:a=0,{filtro_banner}[outv]")
-        filtros.append(f"[{len(imgs)}:a]highpass=f=80,acompressor=threshold=-18dB:ratio=3:attack=5:release=50[outa]")
+        filtros.append(f"[{len(imgs)}:a]{filtro_audio}[outa]")
         cmd.extend([
             "-filter_complex", ";".join(filtros),
             "-map", "[outv]", "-map", "[outa]",
-            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-shortest",
-            str(video_out),
+            "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2",
+            "-shortest", str(video_out),
         ])
 
     res_ff = subprocess.run(cmd, capture_output=True, text=True)
     if res_ff.returncode != 0 or not video_out.exists() or video_out.stat().st_size < 10000:
         raise RuntimeError(f"FFmpeg falhou: {res_ff.stderr[-300:]}")
 
+    # Confirma que a faixa de áudio AAC foi gravada dentro do MP4
+    codec_audio = subprocess.check_output(
+        ["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=codec_name", "-of", "default=noprint_wrappers=1:nokey=1", str(video_out)],
+        text=True,
+    ).strip()
+    if codec_audio != "aac":
+        raise RuntimeError("O ficheiro MP4 final ficou sem faixa de áudio AAC.")
+
+    log(f"Vídeo validado com faixa de áudio ({codec_audio}).")
     return video_out
 
 
@@ -361,7 +374,7 @@ def processar_fila() -> None:
 
         novas_linhas = [f"# CONCLUIDO | {url_limpa}" if l == url_bruta else l for l in linhas]
         LINKS_FILE.write_text("\n".join(novas_linhas) + "\n", encoding="utf-8")
-        log(f"✅ Ciclo autónomo concluído! Vídeo real pronto em: {video}")
+        log(f"✅ Ciclo autónomo concluído! Vídeo com áudio pronto em: {video}")
     except Exception as e:
         log(f"❌ Falha neste item ({e}). Marcado como ERRO para não bloquear os próximos.")
         novas_linhas = [f"# ERRO | {url_limpa}" if l == url_bruta else l for l in linhas]
